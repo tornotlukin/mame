@@ -1562,6 +1562,7 @@ void cps2x_state::cps2x_map(address_map &map)
 	map(0x804056, 0x804057).lw16(NAME([this](offs_t offset, uint16_t data, uint16_t mem_mask) { if (ACCESSING_BITS_0_7) m_vs4p_playmode_game = data & 0x0001; }));
 	map(0x804058, 0x804059).w(FUNC(cps2x_state::cps2x_scroll_page_w));                                                                // CPS-2X scroll page latch: bit 0 = attribute bits 9-11 select a 32MB gfx page
 	map(0x410000, 0x5cffff).rom().region("donor2", 0x1c0000);                                                                         // CPS-2X donor #2 chip, segment 2: donor2 0x1C0000-0x37FFFF
+	map(0x5f0000, 0x5f3fff).ram();                                                                                                    // CPS-2X stage object RAM: 16KB of plain work RAM in the unmapped gap above donor #2's segment 2 (0x5D0000-0x5FFFFF), for the stage lane's own object pool (an msh stage's objects are 0x80 bytes, the game's L3 slots 0x70); nothing reads it until the lane's code does
 	map(0x600000, 0x603fff).ram().share("telemetry");                                                                                 // CPS-2X telemetry NVRAM: 16KB battery-backed work RAM (see the comment above)
 	map(0x620000, 0x65ffff).rom().region("mshx2", 0);                                                                                 // CPS-2X mshx2 chip: the UI lanes
 	map(0x665000, 0x667fff).rom().region("status", 0);                                                                                // CPS-2X status chip: the boot screen and the two changelog pages (see the comment above)
@@ -1863,6 +1864,7 @@ void cps2x_state::cps2x_opcodes_map(address_map &map)
 void cps2x_state::cps2xdemo_map(address_map &map)
 {
 	cps2x_map(map);
+	map(0x5f0000, 0x5f3fff).unmaprw(); // the demo machine has no stage object RAM: its map stays as it was
 	map(0x604000, 0x617fff).rom().region("reel", 0); // CPS-2X reel chip: the demo machine's attract reel
 }
 
