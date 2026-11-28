@@ -698,6 +698,7 @@ public:
 	void cps2_4p_43(machine_config &config) ATTR_COLD; // 4-player, STOCK 4:3 (2v2 variants; NO widescreen)
 	void cps2_4p_duo(machine_config &config) ATTR_COLD; // 4-player 4-live DUO + widescreen (mvscduo standalone)
 	void cps2x(machine_config &config) ATTR_COLD; // CPS-2X expanded board (mvscextra): stock game + expansion chips
+	void cps2xdemo(machine_config &config) ATTR_COLD; // CPS-2X board plus the reel chip (mvscextrademo)
 
 	void init_cps2() ATTR_COLD;
 	void init_cps2nc() ATTR_COLD;
@@ -745,10 +746,31 @@ private:
 	// CPS-2X expanded board (mvscextra). See the block comment above cps2x_map.
 	void cps2x_map(address_map &map) ATTR_COLD;
 	void cps2x_opcodes_map(address_map &map) ATTR_COLD;
+	void cps2xdemo_map(address_map &map) ATTR_COLD;
+	void cps2xdemo_opcodes_map(address_map &map) ATTR_COLD;
 	// Object tile codes gain bit 18 from object-record y bit 15 and bit 19 from x bit 10, and
 	// object x bits 11-12 select the extended sprite palette pages 4-5. Set by init_mvscextra
 	// only; stock sets never see the extra terms.
 	bool m_cps2x_ext_obj = false;
+	// CPS-2X scroll gfx pages. The three scroll layers reach only 8MB of the 128MB ':gfx' region
+	// through the stock mapper (tile bytes 0x800000-0xFFFFFF of the host's own 32MB). On this
+	// board bits 9-11 of a tile's attribute word select a 32MB PAGE that is added to the mapped
+	// code: page 1 = the mshvsf set (0x2000000), page 2 = the xmvsf set (0x4000000), page 3 =
+	// the mshx space (0x6000000). A donor stage's tiles are therefore drawn where they already
+	// sit, from VRAM codes the donor's own map data holds. The stock renderer ignores those
+	// attribute bits, so the pages are live only while the PAGE LATCH is set: the program writes
+	// bit 0 of 0x804058 (an imported stage's setup sets it, a stock stage's setup clears it).
+	// Set up by video_start when m_cps2x_ext_obj is set; stock sets keep the stock tilemaps.
+	// The latch is NOT a save-state item (a new item would refuse every existing state file):
+	// after a state load it is taken from the game's own imported-stage byte, work RAM 0xFF416A
+	// (non-zero while an imported stage runs; the stage lane sets both together).
+	TILE_GET_INFO_MEMBER(cps2x_get_tile0_info);
+	TILE_GET_INFO_MEMBER(cps2x_get_tile1_info);
+	TILE_GET_INFO_MEMBER(cps2x_get_tile2_info);
+	void cps2x_scroll_page_w(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
+	virtual void machine_reset() override;
+	virtual void device_post_load() override ATTR_COLD;
+	bool m_cps2x_scroll_pages = false;
 	// CPS-2X sound extension. See the block comment above cps2x_qsound_sub_map.
 	void cps2x_qsound_sub_map(address_map &map) ATTR_COLD;
 	// cps_state::qsound_sub_map with the chip handlers on qsoundx.
@@ -854,6 +876,119 @@ void cps2x_state::video_start()
 	save_pointer(NAME(m_cps2_buffered_obj), m_cps2_obj_size / 2);
 	save_item(NAME(m_pri_ctrl));
 	save_item(NAME(m_objram_bank));
+
+	// CPS-2X scroll gfx pages: the same three tilemaps with tile callbacks that honor the page
+	// bits (see the class comment). Created after the stock ones, which stay unused.
+	if (m_cps2x_ext_obj)
+	{
+		m_bg_tilemap[0] = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(cps2x_state::cps2x_get_tile0_info)), tilemap_mapper_delegate(*this, FUNC(cps2x_state::tilemap0_scan)),  8,  8, 64, 64);
+		m_bg_tilemap[1] = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(cps2x_state::cps2x_get_tile1_info)), tilemap_mapper_delegate(*this, FUNC(cps2x_state::tilemap1_scan)), 16, 16, 64, 64);
+		m_bg_tilemap[2] = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(cps2x_state::cps2x_get_tile2_info)), tilemap_mapper_delegate(*this, FUNC(cps2x_state::tilemap2_scan)), 32, 32, 64, 64);
+		cps1_update_transmasks();
+	}
+}
+
+// The mapper's layer types, as cps1_v.cpp numbers them.
+static constexpr unsigned CPS2X_GFXTYPE_SCROLL1 = (1 << 1);
+static constexpr unsigned CPS2X_GFXTYPE_SCROLL2 = (1 << 2);
+static constexpr unsigned CPS2X_GFXTYPE_SCROLL3 = (1 << 3);
+
+// One page = one game's 32MB gfx set, in each layer's own code units (8x8 = 64 bytes,
+// 16x16 = 128 bytes, 32x32 = 512 bytes).
+TILE_GET_INFO_MEMBER(cps2x_state::cps2x_get_tile0_info)
+{
+	int code = m_scroll[0][2 * tile_index];
+	const uint16_t attr = m_scroll[0][2 * tile_index + 1];
+
+	code = gfxrom_bank_mapper(CPS2X_GFXTYPE_SCROLL1, code);
+	if (code != -1 && m_cps2x_scroll_pages)
+		code += ((attr >> 9) & 0x07) * 0x80000;
+
+	const uint8_t gfxset = BIT(tile_index, 5);
+
+	tileinfo.set(gfxset,
+			code,
+			(attr & 0x1f) + 0x20,
+			TILE_FLIPYX((attr & 0x60) >> 5));
+	tileinfo.group = (attr & 0x0180) >> 7;
+
+	if (code == -1)
+		tileinfo.pen_data = m_empty_tile;
+}
+
+TILE_GET_INFO_MEMBER(cps2x_state::cps2x_get_tile1_info)
+{
+	int code = m_scroll[1][2 * tile_index];
+	const uint16_t attr = m_scroll[1][2 * tile_index + 1];
+
+	code = gfxrom_bank_mapper(CPS2X_GFXTYPE_SCROLL2, code);
+	if (code != -1 && m_cps2x_scroll_pages)
+		code += ((attr >> 9) & 0x07) * 0x40000;
+
+	tileinfo.set(2,
+			code,
+			(attr & 0x1f) + 0x40,
+			TILE_FLIPYX((attr & 0x60) >> 5));
+	tileinfo.group = (attr & 0x0180) >> 7;
+
+	if (code == -1)
+		tileinfo.pen_data = m_empty_tile;
+}
+
+TILE_GET_INFO_MEMBER(cps2x_state::cps2x_get_tile2_info)
+{
+	int code = m_scroll[2][2 * tile_index] & 0x3fff;
+	const uint16_t attr = m_scroll[2][2 * tile_index + 1];
+
+	code = gfxrom_bank_mapper(CPS2X_GFXTYPE_SCROLL3, code);
+	if (code != -1 && m_cps2x_scroll_pages)
+		code += ((attr >> 9) & 0x07) * 0x10000;
+
+	tileinfo.set(3,
+			code,
+			(attr & 0x1f) + 0x60,
+			TILE_FLIPYX((attr & 0x60) >> 5));
+	tileinfo.group = (attr & 0x0180) >> 7;
+
+	if (code == -1)
+		tileinfo.pen_data = m_empty_tile;
+}
+
+void cps2x_state::cps2x_scroll_page_w(offs_t offset, uint16_t data, uint16_t mem_mask)
+{
+	if (ACCESSING_BITS_0_7)
+	{
+		const bool on = BIT(data, 0);
+		if (on != m_cps2x_scroll_pages)
+		{
+			m_cps2x_scroll_pages = on;
+			for (tilemap_t *tm : m_bg_tilemap)
+				tm->mark_all_dirty();
+		}
+	}
+}
+
+void cps2x_state::device_post_load()
+{
+	cps_state::device_post_load();
+	if (m_cps2x_ext_obj)
+	{
+		m_cps2x_scroll_pages = m_maincpu->space(AS_PROGRAM).read_byte(0xff416a) != 0;
+		for (tilemap_t *tm : m_bg_tilemap)
+			tm->mark_all_dirty();
+	}
+}
+
+void cps2x_state::machine_reset()
+{
+	cps_state::machine_reset();
+	if (m_cps2x_scroll_pages)
+	{
+		m_cps2x_scroll_pages = false;
+		for (tilemap_t *tm : m_bg_tilemap)
+			if (tm)
+				tm->mark_all_dirty();
+	}
 }
 
 
@@ -1371,11 +1506,11 @@ void cps2x_state::cps2_map(address_map &map)
 // precedent of a whole verbatim image:
 //
 //   0x710000-0x7FFFFF  "mshx"   960KB  the converted msh characters (code + data)
-//   0x620000-0x65FFFF  "mshx2"  256KB  growth window, empty until a build fills it
+//   0x620000-0x65FFFF  "mshx2"  256KB  UI lanes (telemetry, colorways, team art, mugshot hook, VS art, name records)
 //
 // 0x710000 is the first byte above the object-RAM mirror (0x708000 + mirror 0x6000 ends at
 // 0x70FFFF) and 0x7FFFFF the last below the CPS-A register mirror at 0x800100, so ':mshx'
-// is the whole hole. The growth window sits above the Q RAM (0x618000-0x619FFF) and below
+// is the whole hole. The mshx2 window sits above the Q RAM (0x618000-0x619FFF) and below
 // the add-on RAM at 0x660000; the comm-device registers at 0x620000-0x620021 exist only on
 // cps2_comm_map, which this board does not use. A decoded-instruction census of mvsc,
 // mshvsf and xmvsf found no address-shaped reference into either window (one `ori.l
@@ -1425,9 +1560,11 @@ void cps2x_state::cps2x_map(address_map &map)
 	// value. The stock 4-player sets keep cps2_4p_map as it is (their programs never read them).
 	map(0x804054, 0x804055).lr16(NAME([this]() -> uint16_t { return vs4p_effective_playmode(); }));
 	map(0x804056, 0x804057).lw16(NAME([this](offs_t offset, uint16_t data, uint16_t mem_mask) { if (ACCESSING_BITS_0_7) m_vs4p_playmode_game = data & 0x0001; }));
+	map(0x804058, 0x804059).w(FUNC(cps2x_state::cps2x_scroll_page_w));                                                                // CPS-2X scroll page latch: bit 0 = attribute bits 9-11 select a 32MB gfx page
 	map(0x410000, 0x5cffff).rom().region("donor2", 0x1c0000);                                                                         // CPS-2X donor #2 chip, segment 2: donor2 0x1C0000-0x37FFFF
+	map(0x5f0000, 0x5f3fff).ram();                                                                                                    // CPS-2X stage object RAM: 16KB of plain work RAM in the unmapped gap above donor #2's segment 2 (0x5D0000-0x5FFFFF), for the stage lane's own object pool (an msh stage's objects are 0x80 bytes, the game's L3 slots 0x70); nothing reads it until the lane's code does
 	map(0x600000, 0x603fff).ram().share("telemetry");                                                                                 // CPS-2X telemetry NVRAM: 16KB battery-backed work RAM (see the comment above)
-	map(0x620000, 0x65ffff).rom().region("mshx2", 0);                                                                                 // CPS-2X mshx growth chip: empty until a build fills it
+	map(0x620000, 0x65ffff).rom().region("mshx2", 0);                                                                                 // CPS-2X mshx2 chip: the UI lanes
 	map(0x665000, 0x667fff).rom().region("status", 0);                                                                                // CPS-2X status chip: the boot screen and the two changelog pages (see the comment above)
 	map(0x668000, 0x6fffff).rom().region("convo", 0);                                                                                 // CPS-2X conversation chip: the match-start dialog lane (see the comment above)
 	map(0x710000, 0x7fffff).rom().region("mshx", 0);                                                                                  // CPS-2X mshx chip: the converted msh characters (built, plaintext)
@@ -1710,13 +1847,31 @@ void cps2x_state::cps2x_opcodes_map(address_map &map)
 {
 	decrypted_opcodes_map(map);
 	map(0x410000, 0x5cffff).rom().region("donor2", 0x1c0000); // CPS-2X donor #2 chip, segment 2: executable in place, unencrypted
-	map(0x620000, 0x65ffff).rom().region("mshx2", 0);         // CPS-2X mshx growth chip: executable, unencrypted
+	map(0x620000, 0x65ffff).rom().region("mshx2", 0);         // CPS-2X mshx2 chip (UI lanes): executable, unencrypted
 	map(0x665000, 0x667fff).rom().region("status", 0);        // CPS-2X status chip: executable, unencrypted
 	map(0x668000, 0x6fffff).rom().region("convo", 0);         // CPS-2X conversation chip: executable, unencrypted
 	map(0x710000, 0x7fffff).rom().region("mshx", 0);          // CPS-2X mshx chip: executable, unencrypted
 	map(0x930000, 0xd2ffff).rom().region("donor", 0);         // CPS-2X donor chip: executable in place, unencrypted
 	map(0xd30000, 0xe2ffff).rom().region("expansion", 0);     // CPS-2X expansion chip: executable, unencrypted
 	map(0xe30000, 0xfeffff).rom().region("donor2", 0);        // CPS-2X donor #2 chip, segment 1: executable in place, unencrypted
+}
+
+// THE REEL CHIP (mvscextrademo only): 80KB of plaintext ROM at 0x604000-0x617FFF, the free run between the
+// telemetry NVRAM (ends 0x603FFF) and the Q RAM (0x618000), ROM_REGION16_BE like the other built chips and mapped
+// in program AND opcodes space. It holds the attract reel of the demo machine (tools/excise/rebaselib/uireel.py):
+// the reel task that replaces the attract sequence, its per-character table and its text. The playable machines
+// do not map it.
+void cps2x_state::cps2xdemo_map(address_map &map)
+{
+	cps2x_map(map);
+	map(0x5f0000, 0x5f3fff).unmaprw(); // the demo machine has no stage object RAM: its map stays as it was
+	map(0x604000, 0x617fff).rom().region("reel", 0); // CPS-2X reel chip: the demo machine's attract reel
+}
+
+void cps2x_state::cps2xdemo_opcodes_map(address_map &map)
+{
+	cps2x_opcodes_map(map);
+	map(0x604000, 0x617fff).rom().region("reel", 0); // CPS-2X reel chip: executable, unencrypted
 }
 
 
@@ -2198,6 +2353,14 @@ void cps2x_state::cps2x(machine_config &config)
 	m_qsoundx->set_sample_space_bits(25); // 32MB: bank byte 0x00-0xFF at page 0, 0x00-0xFF at page 1
 }
 
+// mvscextrademo: the CPS-2X board with the reel chip mapped.
+void cps2x_state::cps2xdemo(machine_config &config)
+{
+	cps2x(config);
+	m_maincpu->set_addrmap(AS_PROGRAM, &cps2x_state::cps2xdemo_map);
+	m_maincpu->set_addrmap(AS_OPCODES, &cps2x_state::cps2xdemo_opcodes_map);
+}
+
 /*************************************
  *
  *  ROM definitions
@@ -2401,14 +2564,14 @@ ROM_END
 // a build product like the expansion, never a verbatim msh image:
 //
 //   "mshx"   960KB  converted msh characters, code + data   -> 68k 0x710000-0x7FFFFF
-//   "mshx2"  256KB  growth window, empty until a build fills it -> 68k 0x620000-0x65FFFF
+//   "mshx2"  256KB  UI lanes (telemetry, colorways, team art, mugshot hook, VS art, name records) -> 68k 0x620000-0x65FFFF
 //   "gfx"    fourth 32MB   msh tiles as CPS-2X banks 12-15  -> tile codes 0xC0000-0xFFFFF
 //                  (reached by object y[15] AND x[10] both set: bits 18 and 19 together).
 //   "qsound" unchanged: msh samples ride the existing page-1 banks 0x140-0x17F.
 //
 // Both mshx regions are ERASEFF (0xFFFF is an illegal 68k instruction, so a pointer aimed
 // past a lane traps instead of executing zeros as `ori.b #0,d0`) and are filled at runtime
-// by the loader probe during the build campaign; a release build gains ROM_LOAD lines.
+// by the loader probe on this dev set; the release set mvscextrab ROM_LOADs them.
 //
 // With "Play Mode" at 1v1 and no payload loaded the set still boots and plays identically
 // to stock mvsc -- nothing in mvsc's program reaches any of the mounted address space.
@@ -2430,11 +2593,12 @@ ROM_START( mvscextra )
 	// ROM_REGION16_BE like the donor chips, so the region's byte order matches the space and
 	// the loader blits mshx.bin verbatim in the 68k view -- the A^1 pair swap stays the
 	// ':expansion' quirk (see the donor chip note below). ERASEFF: filled at runtime by the
-	// loader probe during the build campaign; a release build ROM_LOADs the files here.
+	// loader probe on this dev set; the release set mvscextrab ROM_LOADs the files.
 	ROM_REGION16_BE( 0xf0000, "mshx", ROMREGION_ERASEFF )
-	ROM_REGION16_BE( 0x40000, "mshx2", ROMREGION_ERASEFF ) // CPS-2X mshx growth chip @0x620000
+	ROM_REGION16_BE( 0x40000, "mshx2", ROMREGION_ERASEFF ) // CPS-2X mshx2 chip @0x620000: the UI lanes
 	ROM_REGION16_BE( 0x98000, "convo", ROMREGION_ERASEFF ) // CPS-2X conversation chip @0x668000: the match-start dialog lane, blitted at runtime
 	ROM_REGION16_BE( 0x3000, "status", ROMREGION_ERASEFF ) // CPS-2X status chip @0x665000: the boot screen and the changelog pages, blitted at runtime
+	ROM_REGION16_BE( 0xf0000, "stage", ROMREGION_ERASEFF ) // CPS-2X stage chip @0x810000: the imported fight stages' records, scripts and object classes, blitted at runtime
 
 	// CPS-2X DONOR CHIP @0x930000: mshvsf's WHOLE program image, byte-for-byte, normalised
 	// to the 68k's view by the same 16-bit swapping loader ':maincpu' uses. Donor address A
@@ -2645,6 +2809,239 @@ ROM_START( mvscextrab )
 ROM_END
 // ==== END GENERATED BY tools/excise/release.py ====
 
+// mvscextrademo: the attract-reel machine (a sizzle-reel recorder, not a playable set). The dev layout of mvscextra
+// (stock ROM files, the built chips ERASEFF and blitted by the loader probe) plus the reel chip.
+ROM_START( mvscextrademo )
+	ROM_REGION( CODE_SIZE, "maincpu", 0 ) // 68000 code
+	ROM_LOAD16_WORD_SWAP( "mvce.03a", 0x000000, 0x80000, CRC(824e4a90) SHA1(5c79c166d988d8a75d9941f4ee6fa4d6476e55e1) )
+	ROM_LOAD16_WORD_SWAP( "mvce.04a", 0x080000, 0x80000, CRC(436c5a4e) SHA1(82f4586e888f2550c53bfdc93a53791a595e05bd) )
+	ROM_LOAD16_WORD_SWAP( "mvc.05a",  0x100000, 0x80000, CRC(2d8c8e86) SHA1(b07d640a734c5d336054ed05195786224c9a6cd4) )
+	ROM_LOAD16_WORD_SWAP( "mvc.06a",  0x180000, 0x80000, CRC(8528e1f5) SHA1(cd065c05268ab581b05676da544baf6af642acac) )
+	ROM_LOAD16_WORD_SWAP( "mvc.07",   0x200000, 0x80000, CRC(c3baa32b) SHA1(d35589847e0753e869ffcd7c3abed925bfdb0fa2) )
+	ROM_LOAD16_WORD_SWAP( "mvc.08",   0x280000, 0x80000, CRC(bc002fcd) SHA1(0b6735a071a9274f7ab25c743271fc30411fe819) )
+	ROM_LOAD16_WORD_SWAP( "mvc.09",   0x300000, 0x80000, CRC(c67b26df) SHA1(6e9969246c57269d7ba0992a5cc319c8910bf8a9) )
+	ROM_LOAD16_WORD_SWAP( "mvc.10",   0x380000, 0x80000, CRC(0fdd1e26) SHA1(5fa684d823b4f4eec61ed9e9b8938af5272ae1ed) )
+
+	ROM_REGION( 0x100000, "expansion", ROMREGION_ERASEFF ) // CPS-2X 68k expansion chip @0xD30000 (plaintext; host-side build products, blitted at runtime)
+
+	// CPS-2X MSHX CHIP @0x710000: the converted msh characters. A BUILT chip in mvsc's dialect
+	// (VS group ids, 16-byte records, mvsc struct offsets), never a mounted msh ROM.
+	// ROM_REGION16_BE like the donor chips, so the region's byte order matches the space and
+	// the loader blits mshx.bin verbatim in the 68k view -- the A^1 pair swap stays the
+	// ':expansion' quirk (see the donor chip note below). ERASEFF: filled at runtime by the
+	// loader probe on this dev set; the release set mvscextrab ROM_LOADs the files.
+	ROM_REGION16_BE( 0xf0000, "mshx", ROMREGION_ERASEFF )
+	ROM_REGION16_BE( 0x40000, "mshx2", ROMREGION_ERASEFF ) // CPS-2X mshx2 chip @0x620000: the UI lanes
+	ROM_REGION16_BE( 0x98000, "convo", ROMREGION_ERASEFF ) // CPS-2X conversation chip @0x668000: the match-start dialog lane, blitted at runtime
+	ROM_REGION16_BE( 0x3000, "status", ROMREGION_ERASEFF ) // CPS-2X status chip @0x665000: the boot screen and the changelog pages, blitted at runtime
+
+	// CPS-2X DONOR CHIP @0x930000: mshvsf's WHOLE program image, byte-for-byte, normalised
+	// to the 68k's view by the same 16-bit swapping loader ':maincpu' uses. Donor address A
+	// is readable at A + 0x930000. Nothing is excised, packed or reordered.
+	// ⚠ ROM_REGION16_BE, NOT ROM_REGION(...,0), and that is a measurement not a
+	// preference (tests/probe154_byteorder.lua).  An 8-bit LE-declared region
+	// mapped into this BE 16-bit space through an explicit `.region()` gets a
+	// byte-lane correction, so the 68k reads region[A^1] -- which is exactly why
+	// ':expansion' has to be blitted pair-swapped.  ':maincpu' escapes it only
+	// because it is mapped by the implicit `.rom()` path.  Declaring the donor
+	// chip 16-bit BE makes the region endianness match the space, the correction
+	// disappears, and ROM_LOAD16_WORD_SWAP then puts donor address A at 68k
+	// address A + 0x930000 with plain big-endian words -- one translation, no
+	// byte-order asymmetry, which is the whole point of mounting the image.
+	ROM_REGION16_BE( 0x400000, "donor", 0 )
+	ROM_LOAD16_WORD_SWAP( "mvse.03f", 0x000000, 0x80000, CRC(b72dc199) SHA1(61bd581ea4b969298f8a39fe03023b5456cac750) )
+	ROM_LOAD16_WORD_SWAP( "mvse.04f", 0x080000, 0x80000, CRC(6ef799f9) SHA1(2d45dbf7bc277b84c6bcd9615ab3b80c42af7781) )
+	ROM_LOAD16_WORD_SWAP( "mvs.05a",  0x100000, 0x80000, CRC(1a5de0cb) SHA1(738a27f83704c208d36d73bf766d861ef2d51a89) )
+	ROM_LOAD16_WORD_SWAP( "mvs.06a",  0x180000, 0x80000, CRC(959f3030) SHA1(fbbaa915324815246738f3426232e623f039ce26) )
+	ROM_LOAD16_WORD_SWAP( "mvs.07b",  0x200000, 0x80000, CRC(7f915bdb) SHA1(683da09c5ba55e31b59aa95a8e13c45dc574ab3c) )
+	ROM_LOAD16_WORD_SWAP( "mvs.08a",  0x280000, 0x80000, CRC(c2813884) SHA1(49e5d4bc48f90c8146cb6aafb9240aff0119f1a7) )
+	ROM_LOAD16_WORD_SWAP( "mvs.09b",  0x300000, 0x80000, CRC(3ba08818) SHA1(9ab132a3cac55fcccebe6c99b6fb0ba1305f8f6e) )
+	ROM_LOAD16_WORD_SWAP( "mvs.10b",  0x380000, 0x80000, CRC(cf0dba98) SHA1(f4c1f8a6e7a79ecc6241d5268b3039f8a09ea516) )
+
+	// CPS-2X DONOR #2 CHIP: xmvsf's WHOLE program image (3.5MB, seven files, laid exactly as
+	// ROM_START(xmvsf) lays them), same 16-bit BE declaration and swapping loader as ':donor'.
+	// Mapped through two windows: region 0x000000-0x1BFFFF at 68k 0xE30000, region
+	// 0x1C0000-0x37FFFF at 68k 0x410000 (see cps2x_map).
+	ROM_REGION16_BE( 0x380000, "donor2", 0 )
+	ROM_LOAD16_WORD_SWAP( "xvse.03f", 0x000000, 0x80000, CRC(db06413f) SHA1(c6d8aa1e43fc541e5b4e938258f27ab9ee30ca33) )
+	ROM_LOAD16_WORD_SWAP( "xvse.04f", 0x080000, 0x80000, CRC(ef015aef) SHA1(d3504cb8c38f720b1f4528157266db60c8c6c075) )
+	ROM_LOAD16_WORD_SWAP( "xvs.05a",  0x100000, 0x80000, CRC(7db6025d) SHA1(2d74f48f83f45359bfaca28ab686625766af12ee) )
+	ROM_LOAD16_WORD_SWAP( "xvs.06a",  0x180000, 0x80000, CRC(e8e2c75c) SHA1(929408cb5d98e95cec75ea58e4701b0cbdbcd016) )
+	ROM_LOAD16_WORD_SWAP( "xvs.07",   0x200000, 0x80000, CRC(08f0abed) SHA1(ef16c376232dba63b0b9bc3aa0640f9001ccb68a) )
+	ROM_LOAD16_WORD_SWAP( "xvs.08",   0x280000, 0x80000, CRC(81929675) SHA1(19cf7afbc1daaefec40195e40ba74970f3906a1c) )
+	ROM_LOAD16_WORD_SWAP( "xvs.09",   0x300000, 0x80000, CRC(9641f36b) SHA1(dcba3482d1ba37ccfb30d402793ee063c6621aed) )
+
+	// ROMREGION_ERASEFF is load-bearing: romload only zero-fills regions of 4MB and under.
+	// The fourth 32MB (banks 12-15, tile codes 0xC0000-0xFFFFF) is the mshx tile space: it
+	// stays ERASEFF (an all-0xFF tile is every pixel at pen 15 = transparent, so an
+	// unfilled code draws nothing) and is blitted at runtime like the HUD plates; a release
+	// build ROM_LOADs mshx tile files at 0x6000000. cps2_gfx_decode unshuffles the region in
+	// 0x200000 steps whatever its size, and cps2_render_sprites already composes tile-code
+	// bits 18 and 19 from y[15] and x[10], so the growth itself is the whole gfx change.
+	ROM_REGION( 0x8000000, "gfx", ROMREGION_ERASEFF ) // 128MB: stock 32MB (banks 0-3) + mshvsf's whole 32MB as CPS-2X banks 4-7 + xmvsf's whole 32MB as banks 8-11 + mshx as banks 12-15
+	ROM_LOAD64_WORD( "mvc.13m",   0x0000000, 0x400000, CRC(fa5f74bc) SHA1(79a619248938a85ce4f7794a704647b9cf564fbc) )
+	ROM_LOAD64_WORD( "mvc.15m",   0x0000002, 0x400000, CRC(71938a8f) SHA1(6982f7203458c1c46a1c1c13c0d0f2a5e109d271) )
+	ROM_LOAD64_WORD( "mvc.17m",   0x0000004, 0x400000, CRC(92741d07) SHA1(ddfd70eab7c983ab452194b1860059f8ad694459) )
+	ROM_LOAD64_WORD( "mvc.19m",   0x0000006, 0x400000, CRC(bcb72fc6) SHA1(46ab98dcdf6f5d611646a22a7355939ef5b2bbe5) )
+	ROM_LOAD64_WORD( "mvc.14m",   0x1000000, 0x400000, CRC(7f1df4e4) SHA1(ede92b31c1fe87f91b4fe74ac211f2fb5f863bc2) )
+	ROM_LOAD64_WORD( "mvc.16m",   0x1000002, 0x400000, CRC(90bd3203) SHA1(ed83208c486ea0f407b7e5d16a8cf242a6f73774) )
+	ROM_LOAD64_WORD( "mvc.18m",   0x1000004, 0x400000, CRC(67aaf727) SHA1(e0e69104e31d2c41e18c0d24e9ab962406a7ca9a) )
+	ROM_LOAD64_WORD( "mvc.20m",   0x1000006, 0x400000, CRC(8b0bade8) SHA1(c5732361bb4bf284c4d12a82ac2c5750b1f9d441) )
+	// donor object ROM, whole: mshvsf tile c -> mvscextra tile code 0x40000 + c
+	ROM_LOAD64_WORD( "mvs.13m",   0x2000000, 0x400000, CRC(29b05fd9) SHA1(e8fdb1ee5515a560eb4256ae4fd99bb1192e1a87) )
+	ROM_LOAD64_WORD( "mvs.15m",   0x2000002, 0x400000, CRC(faddccf1) SHA1(4ed03ea91883a0413325f57edcc1614120b5922c) )
+	ROM_LOAD64_WORD( "mvs.17m",   0x2000004, 0x400000, CRC(97aaf4c7) SHA1(6a054921cc14fe080cb3f62c391f8ae3cc7e8ba9) )
+	ROM_LOAD64_WORD( "mvs.19m",   0x2000006, 0x400000, CRC(cb70e915) SHA1(da4d2480d348ac6dfd01256a88f4f3db8357ae46) )
+	ROM_LOAD64_WORD( "mvs.14m",   0x3000000, 0x400000, CRC(b3b1972d) SHA1(0f2c3fb7de014181ee481ec35d0578b2c116c2dc) )
+	ROM_LOAD64_WORD( "mvs.16m",   0x3000002, 0x400000, CRC(08aadb5d) SHA1(3a2c222eca3e7df80ce69951b3db6442312751a4) )
+	ROM_LOAD64_WORD( "mvs.18m",   0x3000004, 0x400000, CRC(c1228b35) SHA1(7afdfb552888c79d0fbb30242b3d917b87fad57a) )
+	ROM_LOAD64_WORD( "mvs.20m",   0x3000006, 0x400000, CRC(366cc6c2) SHA1(6f2a789087c8e404c5227b927fa8328c03593243) )
+	// donor #2 object ROM, whole: xmvsf tile c -> mvscextra tile code 0x80000 + c
+	ROM_LOAD64_WORD( "xvs.13m",   0x4000000, 0x400000, CRC(f6684efd) SHA1(c0a2f3a9e82ab8b084a500aec71ac633e947328c) )
+	ROM_LOAD64_WORD( "xvs.15m",   0x4000002, 0x400000, CRC(29109221) SHA1(898b8f678fd03c462ce0d8eb7fb3441ef601085b) )
+	ROM_LOAD64_WORD( "xvs.17m",   0x4000004, 0x400000, CRC(92db3474) SHA1(7b6f4c8ebfdac167b25f35029068b6253c141fe6) )
+	ROM_LOAD64_WORD( "xvs.19m",   0x4000006, 0x400000, CRC(3733473c) SHA1(6579da7145c95b3ad00844a5fc8c2e22c23365e2) )
+	ROM_LOAD64_WORD( "xvs.14m",   0x5000000, 0x400000, CRC(bcac2e41) SHA1(838ff24f7e8543a787a55a5d592c9517ce3b8b93) )
+	ROM_LOAD64_WORD( "xvs.16m",   0x5000002, 0x400000, CRC(ea04a272) SHA1(cd7c79037b5b4a39bef5156433e984dc4dc2c081) )
+	ROM_LOAD64_WORD( "xvs.18m",   0x5000004, 0x400000, CRC(b0def86a) SHA1(da3a6705ea7050fc5c2c10d33400ed67be9f455d) )
+	ROM_LOAD64_WORD( "xvs.20m",   0x5000006, 0x400000, CRC(4b40ff9f) SHA1(9a981d442132efff09a27408d74646ba357c7357) )
+
+	// CPS-2X SOUND CHIP: 0x210000 instead of QSOUND_SIZE. The stock ROMs load at their stock
+	// offsets and nothing about them moves; what grows is the BANKED half. 128 banks of 0x4000
+	// from region 0x10000 give the Z80 flat 0x008000-0x207FFF -- which is exactly the ceiling
+	// its own bank arithmetic reaches (`(flat>>14)-2` into an 8-bit accumulator, `or $80` at
+	// every D003 write, so banks 0x00-0x7F are the distinguishable set). Stock content ends at
+	// flat 0x40000; everything above it is zero and is where the extension's relocated tables
+	// and the banked script arena live. See cps2x_qsound_banksw_w and atlas/sound-capacity.md.
+	ROM_REGION( 0x210000, "audiocpu", 0 ) // 64k for the audio CPU (+128 banks)
+	ROM_LOAD( "mvc.01",   0x00000, 0x08000, CRC(41629e95) SHA1(36925c05b5fdcbe43283a882d021e5360c947061) )
+	ROM_CONTINUE(         0x10000, 0x18000 )
+	ROM_LOAD( "mvc.02",   0x28000, 0x20000, CRC(963abf6b) SHA1(6b784870e338701cefabbbe4669984b5c4e8a9a5) )
+
+	ROM_REGION( 0x2000000, "qsound", ROMREGION_ERASEFF ) // 32MB: stock 8MB (banks 0x00-0x7F) + mshvsf's whole 8MB as banks 0x80-0xFF + xmvsf's whole 4MB as banks 0x100-0x13F (page 1)
+	ROM_LOAD16_WORD_SWAP( "mvc.11m",   0x000000, 0x400000, CRC(850fe663) SHA1(81e519d05a08855f242ea2e17ee0859b449db895) )
+	ROM_LOAD16_WORD_SWAP( "mvc.12m",   0x400000, 0x400000, CRC(7ccb1896) SHA1(74caadf3282fcc6acffb1bbe3734106f81124121) )
+	// donor sample ROM, whole: donor bank b -> mvscextra bank b + 0x80
+	ROM_LOAD16_WORD_SWAP( "mvs.11m",   0x800000, 0x400000, CRC(86219770) SHA1(4e5b68d382a5aa37f8b0b6434c53a2b95f5f9a4d) )
+	ROM_LOAD16_WORD_SWAP( "mvs.12m",   0xc00000, 0x400000, CRC(f2fd7f68) SHA1(28a30d55d3eaf963006c7cbe7c288099cd3ba536) )
+	// donor #2 sample ROM, whole: xmvsf bank b -> mvscextra bank 0x100 + b (sample page 1)
+	ROM_LOAD16_WORD_SWAP( "xvs.11m",   0x1000000, 0x200000, CRC(9cadcdbc) SHA1(64d3bd53b04daec84c9af4aa3ff010867b3d306d) )
+	ROM_LOAD16_WORD_SWAP( "xvs.12m",   0x1200000, 0x200000, CRC(7b11e460) SHA1(a581c84acaaf0ce056841c15a6f36889e88be68d) )
+
+	ROM_REGION( 0x20, "key", 0 )
+	ROM_LOAD( "mvsc.key",     0x000000, 0x000014, CRC(7e101e09) SHA1(9d725a7c6bbc20e46f749eaec4bab15b0195077a) )
+
+	ROM_REGION16_BE( 0x14000, "reel", ROMREGION_ERASEFF ) // CPS-2X reel chip @0x604000: the attract reel, blitted at runtime
+ROM_END
+
+// mvscextrademob: the attract reel with the build IN THE ROM FILES, as mvscextrab is to mvscextra: the same board
+// (cps2xdemo, the reel chip mapped), no Lua loader. Its block is written by tools/excise/bake.py --machine mvscextrademob --driver.
+// ==== BEGIN GENERATED BY tools/excise/bake.py --machine mvscextrademob: the baked set (do not edit by hand) ====
+// mvscextrademob: mvscextrademo (the attract reel) with the build IN THE ROM FILES (tools/excise/bake.py --machine mvscextrademob over out_demo, 2026-11-25).
+// Same board as mvscextrademo; no Lua loader.  Regenerated by tools/excise/bake.py --machine mvscextrademob --driver.
+ROM_START( mvscextrademob )
+	ROM_REGION( CODE_SIZE, "maincpu", 0 )
+	ROM_LOAD16_WORD_SWAP( "mvx_mvce.03a", 0x000000, 0x80000, CRC(cf606642) SHA1(d1a18a047f64d7deca397770c7e9f55c8eb64ece) )  // stock mvce.03a
+	ROM_LOAD16_WORD_SWAP( "mvx_mvce.04a", 0x080000, 0x80000, CRC(08c074cc) SHA1(0b06125ea10eef64abc108242e5cc67c9e758915) )  // stock mvce.04a
+	ROM_LOAD16_WORD_SWAP( "mvx_mvc.05a", 0x100000, 0x80000, CRC(af661359) SHA1(79f9f79f9e502745293ea212137fc061cb5e170a) )  // stock mvc.05a
+	ROM_LOAD16_WORD_SWAP( "mvx_mvc.06a", 0x180000, 0x80000, CRC(8528e1f5) SHA1(cd065c05268ab581b05676da544baf6af642acac) )  // stock mvc.06a
+	ROM_LOAD16_WORD_SWAP( "mvx_mvc.07", 0x200000, 0x80000, CRC(c3baa32b) SHA1(d35589847e0753e869ffcd7c3abed925bfdb0fa2) )  // stock mvc.07
+	ROM_LOAD16_WORD_SWAP( "mvx_mvc.08", 0x280000, 0x80000, CRC(bc002fcd) SHA1(0b6735a071a9274f7ab25c743271fc30411fe819) )  // stock mvc.08
+	ROM_LOAD16_WORD_SWAP( "mvx_mvc.09", 0x300000, 0x80000, CRC(c67b26df) SHA1(6e9969246c57269d7ba0992a5cc319c8910bf8a9) )  // stock mvc.09
+	ROM_LOAD16_WORD_SWAP( "mvx_mvc.10", 0x380000, 0x80000, CRC(0fdd1e26) SHA1(5fa684d823b4f4eec61ed9e9b8938af5272ae1ed) )  // stock mvc.10
+
+	ROM_REGION( 0x100000, "expansion", ROMREGION_ERASEFF )
+	ROM_LOAD( "mvx_exp.bin", 0x000000, 0x100000, CRC(e4f8a65d) SHA1(323b0070a8841110391749710a3eec006c71135a) )  // CPS-2X build chip
+
+	ROM_REGION16_BE( 0xf0000, "mshx", ROMREGION_ERASEFF )
+	ROM_LOAD16_WORD_SWAP( "mvx_mshx.bin", 0x000000, 0xf0000, CRC(848461da) SHA1(8e868be3f19597b7dcf438ab20141239046b5370) )  // CPS-2X build chip
+
+	ROM_REGION16_BE( 0x40000, "mshx2", ROMREGION_ERASEFF )
+	ROM_LOAD16_WORD_SWAP( "mvx_mshx2.bin", 0x000000, 0x40000, CRC(e0457cc6) SHA1(93a8aa46d003d4301ed0c39025d6e30bbc21db40) )  // CPS-2X build chip
+
+	ROM_REGION16_BE( 0x98000, "convo", ROMREGION_ERASEFF )
+	ROM_LOAD16_WORD_SWAP( "mvx_convo.bin", 0x000000, 0x98000, CRC(2237f97b) SHA1(ab2da4ae903fc621d645b38e98f8251b38d8c187) )  // CPS-2X build chip
+
+	ROM_REGION16_BE( 0x3000, "status", ROMREGION_ERASEFF )
+	ROM_LOAD16_WORD_SWAP( "mvx_status.bin", 0x000000, 0x3000, CRC(36e55ced) SHA1(def8e502bb050b8b64357271f4fff3fd4ef1196f) )  // CPS-2X build chip
+
+	ROM_REGION16_BE( 0x400000, "donor", 0 )
+	ROM_LOAD16_WORD_SWAP( "mvx_mvse.03f", 0x000000, 0x80000, CRC(b72dc199) SHA1(61bd581ea4b969298f8a39fe03023b5456cac750) )  // stock mvse.03f
+	ROM_LOAD16_WORD_SWAP( "mvx_mvse.04f", 0x080000, 0x80000, CRC(ebef4e12) SHA1(ddab190c1757b82672a680a48879e78ec29afa60) )  // stock mvse.04f
+	ROM_LOAD16_WORD_SWAP( "mvx_mvs.05a", 0x100000, 0x80000, CRC(7fa08e94) SHA1(b163551147081b8f3304e916fe32d3789622fb8a) )  // stock mvs.05a
+	ROM_LOAD16_WORD_SWAP( "mvx_mvs.06a", 0x180000, 0x80000, CRC(959f3030) SHA1(fbbaa915324815246738f3426232e623f039ce26) )  // stock mvs.06a
+	ROM_LOAD16_WORD_SWAP( "mvx_mvs.07b", 0x200000, 0x80000, CRC(3ead2856) SHA1(8f47f807c966959506ec2a942e8307a5cd2369e7) )  // stock mvs.07b
+	ROM_LOAD16_WORD_SWAP( "mvx_mvs.08a", 0x280000, 0x80000, CRC(7b21e138) SHA1(6eaf92dcbd2aa4c7a02679eab43a02a1fcf3af3a) )  // stock mvs.08a
+	ROM_LOAD16_WORD_SWAP( "mvx_mvs.09b", 0x300000, 0x80000, CRC(5c537d8a) SHA1(febfe39d635f99710e1e93c30132bfa74d28ab88) )  // stock mvs.09b
+	ROM_LOAD16_WORD_SWAP( "mvx_mvs.10b", 0x380000, 0x80000, CRC(40172eba) SHA1(d7eadf03faff055e29d1b50f01dbd31b82b1524f) )  // stock mvs.10b
+
+	ROM_REGION16_BE( 0x380000, "donor2", 0 )
+	ROM_LOAD16_WORD_SWAP( "mvx_xvse.03f", 0x000000, 0x80000, CRC(db06413f) SHA1(c6d8aa1e43fc541e5b4e938258f27ab9ee30ca33) )  // stock xvse.03f
+	ROM_LOAD16_WORD_SWAP( "mvx_xvse.04f", 0x080000, 0x80000, CRC(f8d6ff21) SHA1(397db0e009606c0a6ec7c3dd12bd6ca9c982557c) )  // stock xvse.04f
+	ROM_LOAD16_WORD_SWAP( "mvx_xvs.05a", 0x100000, 0x80000, CRC(7db6025d) SHA1(2d74f48f83f45359bfaca28ab686625766af12ee) )  // stock xvs.05a
+	ROM_LOAD16_WORD_SWAP( "mvx_xvs.06a", 0x180000, 0x80000, CRC(9c128a5c) SHA1(a81bdba7677900329487bbd8d579024f8fc6b6e2) )  // stock xvs.06a
+	ROM_LOAD16_WORD_SWAP( "mvx_xvs.07", 0x200000, 0x80000, CRC(27b0efda) SHA1(45fada8a2aeb4d9b13cc668ce5eb7c8bde0c319a) )  // stock xvs.07
+	ROM_LOAD16_WORD_SWAP( "mvx_xvs.08", 0x280000, 0x80000, CRC(3049022e) SHA1(796b3302de9aa1bd4a7758db4c7b0181d7e9fcc9) )  // stock xvs.08
+	ROM_LOAD16_WORD_SWAP( "mvx_xvs.09", 0x300000, 0x80000, CRC(5b9b3cbc) SHA1(0ef592194330ee2b8b5f544425cafe03b5c0cbb5) )  // stock xvs.09
+
+	ROM_REGION( 0x8000000, "gfx", ROMREGION_ERASEFF )
+	ROM_LOAD64_WORD( "mvx_mvc.13m", 0x0000000, 0x400000, CRC(322b0224) SHA1(cac44c6da6a15d6f6cd16481c72e446a469877d4) )  // stock mvc.13m
+	ROM_LOAD64_WORD( "mvx_mvc.15m", 0x0000002, 0x400000, CRC(dc320a1b) SHA1(1c8b2d9907730dd47b2ceb99383a6783f715bafe) )  // stock mvc.15m
+	ROM_LOAD64_WORD( "mvx_mvc.17m", 0x0000004, 0x400000, CRC(bf49160c) SHA1(6b631ef459ff6d634b948bef89a09e0f86cd7e44) )  // stock mvc.17m
+	ROM_LOAD64_WORD( "mvx_mvc.19m", 0x0000006, 0x400000, CRC(e82c6e7e) SHA1(6ca717dc3938efbe211bfc51ca8471e7fa62b521) )  // stock mvc.19m
+	ROM_LOAD64_WORD( "mvx_mvc.14m", 0x1000000, 0x400000, CRC(7f1df4e4) SHA1(ede92b31c1fe87f91b4fe74ac211f2fb5f863bc2) )  // stock mvc.14m
+	ROM_LOAD64_WORD( "mvx_mvc.16m", 0x1000002, 0x400000, CRC(90bd3203) SHA1(ed83208c486ea0f407b7e5d16a8cf242a6f73774) )  // stock mvc.16m
+	ROM_LOAD64_WORD( "mvx_mvc.18m", 0x1000004, 0x400000, CRC(67aaf727) SHA1(e0e69104e31d2c41e18c0d24e9ab962406a7ca9a) )  // stock mvc.18m
+	ROM_LOAD64_WORD( "mvx_mvc.20m", 0x1000006, 0x400000, CRC(8b0bade8) SHA1(c5732361bb4bf284c4d12a82ac2c5750b1f9d441) )  // stock mvc.20m
+	ROM_LOAD64_WORD( "mvx_mvs.13m", 0x2000000, 0x400000, CRC(377a36f5) SHA1(22a2c3ebcb543fe87989431f013335676fbd7d58) )  // stock mvs.13m
+	ROM_LOAD64_WORD( "mvx_mvs.15m", 0x2000002, 0x400000, CRC(faddccf1) SHA1(4ed03ea91883a0413325f57edcc1614120b5922c) )  // stock mvs.15m
+	ROM_LOAD64_WORD( "mvx_mvs.17m", 0x2000004, 0x400000, CRC(4c70d821) SHA1(c0f46ef60960c5dbe23b804df952e0c2e542f77c) )  // stock mvs.17m
+	ROM_LOAD64_WORD( "mvx_mvs.19m", 0x2000006, 0x400000, CRC(cb70e915) SHA1(da4d2480d348ac6dfd01256a88f4f3db8357ae46) )  // stock mvs.19m
+	ROM_LOAD64_WORD( "mvx_mvs.14m", 0x3000000, 0x400000, CRC(867d772b) SHA1(625c137b163769647c7ec3122d179eaa8348be1a) )  // stock mvs.14m
+	ROM_LOAD64_WORD( "mvx_mvs.16m", 0x3000002, 0x400000, CRC(bccc54c4) SHA1(cfab87a1baf90b55b7f2dc1ae6dddc9301a6b533) )  // stock mvs.16m
+	ROM_LOAD64_WORD( "mvx_mvs.18m", 0x3000004, 0x400000, CRC(b5184f74) SHA1(a6e7fe3bd8e007381576482cd6d9b26f9d6c1829) )  // stock mvs.18m
+	ROM_LOAD64_WORD( "mvx_mvs.20m", 0x3000006, 0x400000, CRC(4dd37b72) SHA1(bcd187a9404151733153432528356e69c747574f) )  // stock mvs.20m
+	ROM_LOAD64_WORD( "mvx_xvs.13m", 0x4000000, 0x400000, CRC(cd05fdab) SHA1(600972af23c88f2f6da861093d59ac392bf83f3c) )  // stock xvs.13m
+	ROM_LOAD64_WORD( "mvx_xvs.15m", 0x4000002, 0x400000, CRC(29109221) SHA1(898b8f678fd03c462ce0d8eb7fb3441ef601085b) )  // stock xvs.15m
+	ROM_LOAD64_WORD( "mvx_xvs.17m", 0x4000004, 0x400000, CRC(1c248c1c) SHA1(6f92e1735b0b2e1ffb72d0cdb3a4aef678f5bd69) )  // stock xvs.17m
+	ROM_LOAD64_WORD( "mvx_xvs.19m", 0x4000006, 0x400000, CRC(3733473c) SHA1(6579da7145c95b3ad00844a5fc8c2e22c23365e2) )  // stock xvs.19m
+	ROM_LOAD64_WORD( "mvx_xvs.14m", 0x5000000, 0x400000, CRC(bcac2e41) SHA1(838ff24f7e8543a787a55a5d592c9517ce3b8b93) )  // stock xvs.14m
+	ROM_LOAD64_WORD( "mvx_xvs.16m", 0x5000002, 0x400000, CRC(ea04a272) SHA1(cd7c79037b5b4a39bef5156433e984dc4dc2c081) )  // stock xvs.16m
+	ROM_LOAD64_WORD( "mvx_xvs.18m", 0x5000004, 0x400000, CRC(b0def86a) SHA1(da3a6705ea7050fc5c2c10d33400ed67be9f455d) )  // stock xvs.18m
+	ROM_LOAD64_WORD( "mvx_xvs.20m", 0x5000006, 0x400000, CRC(4b40ff9f) SHA1(9a981d442132efff09a27408d74646ba357c7357) )  // stock xvs.20m
+	ROM_LOAD64_WORD( "mvx_mshx.13m", 0x6000000, 0x400000, CRC(0131cb5b) SHA1(5ca3957d704a6e3a7ae5b0facf0faf4cb4ae3a4a) )  // CPS-2X build chip
+	ROM_LOAD64_WORD( "mvx_mshx.15m", 0x6000002, 0x400000, CRC(1078284d) SHA1(a44a9015bc8a343ccd440185901230bebde68abe) )  // CPS-2X build chip
+	ROM_LOAD64_WORD( "mvx_mshx.17m", 0x6000004, 0x400000, CRC(60baec41) SHA1(02c4bf33d8c2ce12523a0e34db4345e96495b4fd) )  // CPS-2X build chip
+	ROM_LOAD64_WORD( "mvx_mshx.19m", 0x6000006, 0x400000, CRC(a1b4244b) SHA1(ae7b00b4ae83e75af7e5ef5f4524454c6cb9e363) )  // CPS-2X build chip
+	ROM_LOAD64_WORD( "mvx_mshx.14m", 0x7000000, 0x400000, CRC(e75a6049) SHA1(bd36ee499e7b33f23759d1151d6a218c803402b6) )  // CPS-2X build chip
+	ROM_LOAD64_WORD( "mvx_mshx.16m", 0x7000002, 0x400000, CRC(834eca82) SHA1(1c47763d2d6747d327c3c955893beacb06bf4008) )  // CPS-2X build chip
+	ROM_LOAD64_WORD( "mvx_mshx.18m", 0x7000004, 0x400000, CRC(3baf821a) SHA1(8ff5fefbbb3ef4d70cdf5d003d61366f5b4826c6) )  // CPS-2X build chip
+	ROM_LOAD64_WORD( "mvx_mshx.20m", 0x7000006, 0x400000, CRC(9a85841c) SHA1(76936ae5092cebb18b8dd48b7f93af5d7cdb90e6) )  // CPS-2X build chip
+
+	ROM_REGION( 0x210000, "audiocpu", 0 )
+	ROM_LOAD( "mvx_mvc.01", 0x000000, 0x8000, CRC(bb1fefb4) SHA1(7023dc55d6ab8d70b88c59b415abc1314ce53552) )  // stock mvc.01
+	ROM_CONTINUE( 0x10000, 0x18000 )
+	ROM_LOAD( "mvx_mvc.02", 0x028000, 0x20000, CRC(423b9157) SHA1(85627b6fa8e73b2a9d1e2ab2aff37409c1f03b83) )  // stock mvc.02
+	ROM_LOAD( "mvx_snd.ext", 0x048000, 0x1c8000, CRC(f2244539) SHA1(8a218ee3cfb2263eaea224ce3a918778decaeba1) )  // CPS-2X build chip
+
+	ROM_REGION( 0x2000000, "qsound", ROMREGION_ERASEFF )
+	ROM_LOAD16_WORD_SWAP( "mvx_mvc.11m", 0x0000000, 0x400000, CRC(850fe663) SHA1(81e519d05a08855f242ea2e17ee0859b449db895) )  // stock mvc.11m
+	ROM_LOAD16_WORD_SWAP( "mvx_mvc.12m", 0x0400000, 0x400000, CRC(7ccb1896) SHA1(74caadf3282fcc6acffb1bbe3734106f81124121) )  // stock mvc.12m
+	ROM_LOAD16_WORD_SWAP( "mvx_mvs.11m", 0x0800000, 0x400000, CRC(86219770) SHA1(4e5b68d382a5aa37f8b0b6434c53a2b95f5f9a4d) )  // stock mvs.11m
+	ROM_LOAD16_WORD_SWAP( "mvx_mvs.12m", 0x0c00000, 0x400000, CRC(f2fd7f68) SHA1(28a30d55d3eaf963006c7cbe7c288099cd3ba536) )  // stock mvs.12m
+	ROM_LOAD16_WORD_SWAP( "mvx_xvs.11m", 0x1000000, 0x200000, CRC(9cadcdbc) SHA1(64d3bd53b04daec84c9af4aa3ff010867b3d306d) )  // stock xvs.11m
+	ROM_LOAD16_WORD_SWAP( "mvx_xvs.12m", 0x1200000, 0x200000, CRC(7b11e460) SHA1(a581c84acaaf0ce056841c15a6f36889e88be68d) )  // stock xvs.12m
+	ROM_LOAD16_WORD_SWAP( "mvx_mshx.11m", 0x1400000, 0x200000, CRC(37ac6d30) SHA1(ec67421fbf4a08a686e76792cb35e9cbf04d022d) )  // CPS-2X build chip
+	ROM_LOAD16_WORD_SWAP( "mvx_mshx.12m", 0x1600000, 0x200000, CRC(de092570) SHA1(a03d0df901f6ea79685eaed67db65bee14ec29c6) )  // CPS-2X build chip
+
+	ROM_REGION( 0x20, "key", 0 )
+	ROM_LOAD( "mvx_mvsc.key", 0x000000, 0x14, CRC(7e101e09) SHA1(9d725a7c6bbc20e46f749eaec4bab15b0195077a) )  // stock mvsc.key
+
+	ROM_REGION16_BE( 0x14000, "reel", ROMREGION_ERASEFF )
+	ROM_LOAD16_WORD_SWAP( "mvx_reel.bin", 0x000000, 0x14000, CRC(a188c305) SHA1(2e0084fb6c55e76c9f82622835596787c53fe2f6) )  // CPS-2X build chip
+ROM_END
+// ==== END GENERATED BY tools/excise/bake.py --machine mvscextrademob ====
+
 /*************************************
  *
  *  Games initialization
@@ -2774,6 +3171,17 @@ void cps2x_state::init_mvscextra()
 	init_vs4p(0xff3800, 0xff3c00);
 	save_item(NAME(m_vs4p_playmode_game));
 	m_cps2x_ext_obj = true;
+	// THE STAGE CHIP: 960KB of plaintext ROM at 0x810000-0x8FFFFF (program and opcodes space),
+	// ROM_REGION16_BE like the other built chips: the imported fight stages' hook stubs, records,
+	// lifted scripts and object classes (the stage lane). The range lies between the I/O block
+	// (0x804000-0x80417F) and video RAM (0x900000); no program of the four games names it.
+	// Mapped here, for the sets that declare the region (mvscextra, mvscextrab), so the demo
+	// machines' maps and sets are unchanged.
+	if (memory_region *const stage = memregion("stage"))
+	{
+		m_maincpu->space(AS_PROGRAM).install_rom(0x810000, 0x8fffff, stage->base());
+		m_maincpu->space(AS_OPCODES).install_rom(0x810000, 0x8fffff, stage->base());
+	}
 	// Extended sprite palette pages 4-5 (object x[11:12], see cps2_render_sprites): the 16x16
 	// element is declared with 0x80 colour codes and the renderer takes the code modulo that
 	// count, so widen it to the 0xC0 codes the 0xC00-pen palette holds. Codes below 0x80 (sprites
@@ -2808,5 +3216,7 @@ GAME( 1996, xmvsf2v2,   xmvsf,  cps2_4p_43,  cps2_4p6b_mode2v2, cps2x_state, ini
 GAME( 1997, mshvsf2v2,  mshvsf, cps2_4p_43,  cps2_4p6b_mode2v2, cps2x_state, init_mshvsf_4p,  ROT0, "TORNOTLUKIN", "Marvel Super Heroes Vs. Street Fighter 2v2 (secret characters)", MACHINE_SUPPORTS_SAVE )
 GAME( 1998, mvsc2v2,    mvsc,   cps2_4p_43,  cps2_4p6b_mode2v2, cps2x_state, init_mvsc2v2_4p, ROT0, "TORNOTLUKIN", "Marvel Vs. Capcom: Clash of Super Heroes 2v2 (all characters)", MACHINE_SUPPORTS_SAVE )
 GAME( 1998, mvscduo,    mvsc,   cps2_4p_duo, cps2_4p6b_duo,     cps2x_state, init_mvscduo,    ROT0, "TORNOTLUKIN", "Marvel Vs. Capcom: Clash of Super Heroes Duo (widescreen)", MACHINE_SUPPORTS_SAVE )
-GAME( 1998, mvscextra,  mvsc,   cps2x,       cps2x_mode,        cps2x_state, init_mvscextra,  ROT0, "TORNOTLUKIN", "Marvel Vs. Capcom: Clash of Super Heroes Extra (CPS-2X expanded roster)", MACHINE_SUPPORTS_SAVE )
-GAME( 1998, mvscextrab, 0,      cps2x,       cps2x_mode,        cps2x_state, init_mvscextra,  ROT0, "TORNOTLUKIN", "Marvel Vs. Capcom: Clash of Super Heroes Extra (CPS-2X, baked release ROMs)", MACHINE_SUPPORTS_SAVE )
+GAME( 1998, mvscextra,  mvsc,   cps2x,       cps2x_mode,        cps2x_state, init_mvscextra,  ROT0, "TORNOTLUKIN", "Marvel Vs. Capcom Ultra (CPS-2X expanded roster)", MACHINE_SUPPORTS_SAVE )
+GAME( 1998, mvscextrab, 0,      cps2x,       cps2x_mode,        cps2x_state, init_mvscextra,  ROT0, "TORNOTLUKIN", "Marvel Vs. Capcom Ultra (CPS-2X, baked release ROMs)", MACHINE_SUPPORTS_SAVE )
+GAME( 1998, mvscextrademo, mvsc, cps2xdemo,   cps2x_mode,        cps2x_state, init_mvscextra,  ROT0, "TORNOTLUKIN", "Marvel Vs. Capcom Ultra (CPS-2X, attract reel)", MACHINE_SUPPORTS_SAVE )
+GAME( 1998, mvscextrademob, mvsc, cps2xdemo,  cps2x_mode,        cps2x_state, init_mvscextra,  ROT0, "TORNOTLUKIN", "Marvel Vs. Capcom Ultra (CPS-2X, attract reel, baked ROMs)", MACHINE_SUPPORTS_SAVE )
